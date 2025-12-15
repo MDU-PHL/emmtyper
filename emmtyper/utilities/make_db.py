@@ -3,7 +3,7 @@ Update and make a BLAST DB from a new DB FASTA file
 """
 
 import subprocess
-import ftplib
+import urllib.request
 import logging
 import datetime
 from dateutil import parser
@@ -55,17 +55,18 @@ class DBMetadata:
             self.metad = {
                     "updated_on": f"{datetime.datetime.today():%Y-%m-%d}",
                     "host": "ftp.cdc.gov",
-                    "filename": "/pub/infectious_diseases/biotech/tsemm/trimmed.tfa",
+                    "filename": "/pub/infectious_diseases/biotech/tsemm/alltrimmed.tfa",
                     "uploaded_to_server_on": "",
             }
 
-    def needs_updating(self):
-        con = ftplib.FTP(host=self.metad['host'], user=self.user, passwd=self.passwd)
-        modified_date = parser.parse(con.sendcmd("MDTM " + self.metad['db_name'])[4:])
-        LOGGER.debug(
-            f"Is {modified_date:%Y-%m-%d} later than {self.uploaded_to_server_on:%Y-%m-%d}?: {modified_date.date() > self.uploaded_to_server_on.date()}"
-        )
-        return modified_date.date() > self.uploaded_to_server_on.date()
+    def needs_updating(self, modified_time):
+        if self.metad.get('uploaded_to_server_on'):
+            uploaded_date = self.metad['uploaded_to_server_on'] if isinstance(self.metad['uploaded_to_server_on'], datetime.datetime) else parser.parse(str(self.metad['uploaded_to_server_on']))
+            LOGGER.debug(
+                f"Is {modified_time:%Y-%m-%d} later than {uploaded_date:%Y-%m-%d}?: {modified_time.date() > uploaded_date.date()}"
+            )
+            return modified_time.date() > uploaded_date.date()
+        return True
 
     def update_info(self, key, value):
         try:
@@ -136,25 +137,41 @@ def download_cdc_db(
     db_path.mkdir(parents=True, exist_ok=True)
     db_metadata = db_path / db_metadata
     db_fasta = db_path / "emm.fna"
-    db = DBMetadata(db_metadata)
+    db = DBMetadata(db_metadata, passwd, user)
     filename = db.metad["filename"]
     host = db.metad["host"]
-    con = ftplib.FTP(host=host, user=user, passwd=passwd)
+    
+    # Use HTTPS URL directly to avoid FTP authentication issues
+    url = f"https://{host}{filename}"
     updated_on = f"{datetime.datetime.today():%Y-%m-%d}"
-    modified_time = parser.parse(con.sendcmd("MDTM " + filename)[4:])
+    
+    # Try to get the last modified time from HTTP headers
+    try:
+        req = urllib.request.Request(url, method='HEAD')
+        with urllib.request.urlopen(req) as response:
+            last_modified = response.headers.get('Last-Modified')
+            if last_modified:
+                modified_time = parser.parse(last_modified)
+            else:
+                modified_time = datetime.datetime.today()
+    except Exception as e:
+        LOGGER.warning(f"Could not get last modified time: {e}. Proceeding with download.")
+        modified_time = datetime.datetime.today()
+    
     if db.needs_updating(modified_time):
-        with open(db_fasta, "wb") as emm_fa:
-            con.retrbinary(f"RETR {filename}", emm_fa.write)
+        LOGGER.info(f"Downloading EMM database from {url}...")
         try:
+            urllib.request.urlretrieve(url, db_fasta)
             if db_fasta.exists():
-                db.make_db(db_fasta, updated_on)
+                db.make_db(db_fasta)
                 db.update_info("updated_on", updated_on)
                 db.update_info("uploaded_to_server_on", f"{modified_time:%Y-%m-%d}")
                 db.update_metadata_file()
             else:
-                raise FileNotFoundError
-        except FileNotFoundError as error:
-            LOGGER.exception(error)
+                raise FileNotFoundError(f"Failed to download database file to {db_fasta}")
+        except Exception as error:
+            LOGGER.exception(f"Error downloading or processing database: {error}")
+            raise
     else:
         LOGGER.info("EMM DB is up-to-date.")
 
